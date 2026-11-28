@@ -315,6 +315,22 @@ public:
 	/// @brief Resets REX prefix state (called by prefix handlers).
 	void reset_rex_prefix_state() noexcept;
 
+	/// @brief Clears the REPE/REPNE prefix flags (called by handlers if F3/F2 is a mandatory prefix).
+	void clear_mandatory_prefix( Instruction& instruction ) const noexcept {
+	  instruction.set_has_repe_prefix( false );
+	  instruction.set_has_repne_prefix( false );
+	}
+
+	/// @brief Clears the REPE prefix flag (called by handlers if F3 is a mandatory prefix).
+	void clear_mandatory_prefix_f3( Instruction& instruction ) const noexcept {
+	  instruction.set_has_repe_prefix( false );
+	}
+
+	/// @brief Clears the REPNE prefix flag (called by handlers if F2 is a mandatory prefix).
+	void clear_mandatory_prefix_f2( Instruction& instruction ) const noexcept {
+	  instruction.set_has_repne_prefix( false );
+	}
+
 	/// @brief Calls the map0 opcode handler table.
 	void call_opcode_handlers_map0_table( Instruction& instruction ) noexcept;
 
@@ -376,6 +392,18 @@ public:
 
 private:
 	void decode_internal( Instruction& instruction ) noexcept;
+
+	/// @brief Checks the decoded instruction against the encoding rules of its opcode.
+	/// Sets the invalid instruction flag if it can't be encoded like that.
+	void check_instruction( Instruction& instruction ) noexcept;
+
+	/// @brief Converts a sign extended 32-bit displacement to a 64-bit displacement.
+	/// It's zero extended if the address size is 32 bits.
+	[[nodiscard]] uint64_t get_displ32( uint32_t displ ) const noexcept {
+	  return state_.address_size == OpSize::SIZE64
+	    ? static_cast<uint64_t>( static_cast<int64_t>( static_cast<int32_t>( displ ) ) )
+	    : displ;
+	}
 
 	// Memory decoding helpers
 	void read_op_mem_32_or_64( Instruction& instruction, uint32_t operand_index ) noexcept;
@@ -466,6 +494,9 @@ private:
 	  std::vector<internal::HandlerEntry> handlers_evex_0f3a;
 	  std::vector<internal::HandlerEntry> handlers_evex_map5;
 	  std::vector<internal::HandlerEntry> handlers_evex_map6;
+	  std::vector<internal::HandlerEntry> handlers_xop_map8;
+	  std::vector<internal::HandlerEntry> handlers_xop_map9;
+	  std::vector<internal::HandlerEntry> handlers_xop_map10;
 	};
 	#endif
 

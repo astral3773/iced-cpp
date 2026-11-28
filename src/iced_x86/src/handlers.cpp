@@ -2,6 +2,7 @@
 // Copyright (C) 2018-present iced project and contributors
 
 #include "iced_x86/internal/handlers.hpp"
+#include "iced_x86/internal/legacy_handler_flags.hpp"
 #include "iced_x86/decoder.hpp"
 
 namespace iced_x86 {
@@ -195,6 +196,7 @@ void OpCodeHandler_Bitness_DontReadModRM::decode( const OpCodeHandler* self_ptr,
 
 void OpCodeHandler_MandatoryPrefix::decode( const OpCodeHandler* self_ptr, Decoder& decoder, Instruction& instruction ) {
   auto* self = reinterpret_cast<const OpCodeHandler_MandatoryPrefix*>( self_ptr );
+  decoder.clear_mandatory_prefix( instruction );
   auto prefix_idx = static_cast<size_t>( decoder.state().mandatory_prefix );
   auto& entry = self->handlers[prefix_idx];
   // Call directly - modrm was already read by caller if needed
@@ -206,11 +208,19 @@ void OpCodeHandler_MandatoryPrefix3::decode( const OpCodeHandler* self_ptr, Deco
   auto prefix_idx = static_cast<size_t>( decoder.state().mandatory_prefix );
   auto mod_ = decoder.state().mod_;
 
+  // Each handler has a flag: if it's set, the prefix isn't a mandatory prefix (it's kept).
+  // HANDLER_REG is bit 0, HANDLER_MEM bit 1, followed by the 66, F3 and F2 flags.
   const HandlerEntry* entry;
+  uint32_t flag;
   if ( mod_ == 3 ) {
     entry = &self->handlers_reg[prefix_idx];
+    flag = static_cast<uint32_t>( LegacyHandlerFlags::HANDLER_REG ) << ( prefix_idx * 2 );
   } else {
     entry = &self->handlers_mem[prefix_idx];
+    flag = static_cast<uint32_t>( LegacyHandlerFlags::HANDLER_MEM ) << ( prefix_idx * 2 );
+  }
+  if ( ( self->flags & flag ) == 0 ) {
+    decoder.clear_mandatory_prefix( instruction );
   }
   entry->decode( entry->handler, decoder, instruction );
 }
@@ -218,6 +228,16 @@ void OpCodeHandler_MandatoryPrefix3::decode( const OpCodeHandler* self_ptr, Deco
 void OpCodeHandler_MandatoryPrefix4::decode( const OpCodeHandler* self_ptr, Decoder& decoder, Instruction& instruction ) {
   auto* self = reinterpret_cast<const OpCodeHandler_MandatoryPrefix4*>( self_ptr );
   auto prefix_idx = static_cast<size_t>( decoder.state().mandatory_prefix );
+  // flags: bit 2 = clear F3, bit 3 = clear F2
+  if ( decoder.state().mandatory_prefix == DecoderMandatoryPrefix::PF3 ) {
+    if ( ( self->flags & 4 ) != 0 ) {
+      decoder.clear_mandatory_prefix_f3( instruction );
+    }
+  } else if ( decoder.state().mandatory_prefix == DecoderMandatoryPrefix::PF2 ) {
+    if ( ( self->flags & 8 ) != 0 ) {
+      decoder.clear_mandatory_prefix_f2( instruction );
+    }
+  }
   auto& entry = self->handlers[prefix_idx];
   entry.decode( entry.handler, decoder, instruction );
 }
@@ -372,6 +392,8 @@ void OpCodeHandler_PrefixF0::decode( const OpCodeHandler* /*self_ptr*/, Decoder&
 }
 
 void OpCodeHandler_PrefixF2::decode( const OpCodeHandler* /*self_ptr*/, Decoder& decoder, Instruction& instruction ) {
+  // The last F2/F3 prefix wins
+  instruction.set_has_repe_prefix( false );
   instruction.set_has_repne_prefix( true );
   decoder.state().mandatory_prefix = DecoderMandatoryPrefix::PF2;
   decoder.reset_rex_prefix_state();
@@ -379,6 +401,8 @@ void OpCodeHandler_PrefixF2::decode( const OpCodeHandler* /*self_ptr*/, Decoder&
 }
 
 void OpCodeHandler_PrefixF3::decode( const OpCodeHandler* /*self_ptr*/, Decoder& decoder, Instruction& instruction ) {
+  // The last F2/F3 prefix wins
+  instruction.set_has_repne_prefix( false );
   instruction.set_has_repe_prefix( true );
   decoder.state().mandatory_prefix = DecoderMandatoryPrefix::PF3;
   decoder.reset_rex_prefix_state();
@@ -751,6 +775,9 @@ void OpCodeHandler_Ev_Sw::decode( const OpCodeHandler* self_ptr, Decoder& decode
 void OpCodeHandler_Evj::decode( const OpCodeHandler* self_ptr, Decoder& decoder, Instruction& instr ) {
   auto* self = reinterpret_cast<const OpCodeHandler_Evj*>( self_ptr );
   auto op_size = decoder.state().operand_size;
+  if ( decoder.is_64bit_mode() ) {
+    op_size = OpSize::SIZE64;
+  }
   Code codes[] = { self->code16, self->code32, self->code64 };
   instr.set_code( codes[static_cast<std::size_t>( op_size )] );
 
@@ -776,7 +803,7 @@ void OpCodeHandler_Evw::decode( const OpCodeHandler* self_ptr, Decoder& decoder,
   // Op0: Ev (but uses word registers)
   if ( decoder.state().mod_ == 3 ) {
     uint32_t rm_idx = decoder.state().rm + decoder.state().extra_base_register_base;
-    instr.set_op0_register( add_reg( Register::AX, rm_idx ) );
+    instr.set_op0_register( add_reg( get_gpr_base( op_size ), rm_idx ) );
     instr.set_op0_kind( OpKind::REGISTER );
   } else {
     instr.set_op0_kind( OpKind::MEMORY );
@@ -794,7 +821,7 @@ void OpCodeHandler_Ew::decode( const OpCodeHandler* self_ptr, Decoder& decoder, 
   // Op0: Ew (word register/memory)
   if ( decoder.state().mod_ == 3 ) {
     uint32_t rm_idx = decoder.state().rm + decoder.state().extra_base_register_base;
-    instr.set_op0_register( add_reg( Register::AX, rm_idx ) );
+    instr.set_op0_register( add_reg( get_gpr_base( op_size ), rm_idx ) );
     instr.set_op0_kind( OpKind::REGISTER );
   } else {
     instr.set_op0_kind( OpKind::MEMORY );
@@ -868,21 +895,33 @@ void OpCodeHandler_Ev_REXW::decode( const OpCodeHandler* self_ptr, Decoder& deco
     reg_base = Register::EAX;
   }
 
+  // flags: bit 0 = register operand is allowed, bit 1 = memory operand is allowed, bit 2 = 66h prefix isn't allowed
+  const bool check = decoder.invalid_check_mask() != 0;
+  if ( check && ( self->flags & 4 ) != 0 && ( decoder.state().flags & StateFlags::HAS66 ) != 0 ) {
+    decoder.set_invalid_instruction();
+  }
+
   // Op0: Ev
   if ( decoder.state().mod_ == 3 ) {
     uint32_t rm_idx = decoder.state().rm + decoder.state().extra_base_register_base;
     instr.set_op0_register( add_reg( reg_base, rm_idx ) );
     instr.set_op0_kind( OpKind::REGISTER );
+    if ( check && ( self->flags & 1 ) == 0 ) {
+      decoder.set_invalid_instruction();
+    }
   } else {
     instr.set_op0_kind( OpKind::MEMORY );
     decoder.read_op_mem( instr, 0 );
+    if ( check && ( self->flags & 2 ) == 0 ) {
+      decoder.set_invalid_instruction();
+    }
   }
 }
 
 // OpCodeHandler_Ev_P: Ev, Pq (MMX register)
 void OpCodeHandler_Ev_P::decode( const OpCodeHandler* self_ptr, Decoder& decoder, Instruction& instr ) {
   auto* self = reinterpret_cast<const OpCodeHandler_Ev_P*>( self_ptr );
-  instr.set_code( decoder.is_64bit_mode() ? self->code64 : self->code32 );
+  instr.set_code( ( ( decoder.state().flags & StateFlags::W ) != 0 ) ? self->code64 : self->code32 );
 
   // Op1: Pq (MMX register from reg field)
   uint32_t reg_idx = decoder.state().reg;
@@ -890,7 +929,7 @@ void OpCodeHandler_Ev_P::decode( const OpCodeHandler* self_ptr, Decoder& decoder
   instr.set_op1_kind( OpKind::REGISTER );
 
   // Op0: Ev
-  Register reg_base = decoder.is_64bit_mode() ? Register::RAX : Register::EAX;
+  Register reg_base = ( ( decoder.state().flags & StateFlags::W ) != 0 ) ? Register::RAX : Register::EAX;
   if ( decoder.state().mod_ == 3 ) {
     uint32_t rm_idx = decoder.state().rm + decoder.state().extra_base_register_base;
     instr.set_op0_register( add_reg( reg_base, rm_idx ) );
@@ -904,7 +943,7 @@ void OpCodeHandler_Ev_P::decode( const OpCodeHandler* self_ptr, Decoder& decoder
 // OpCodeHandler_Ev_VX: Ev, Vx (XMM register)
 void OpCodeHandler_Ev_VX::decode( const OpCodeHandler* self_ptr, Decoder& decoder, Instruction& instr ) {
   auto* self = reinterpret_cast<const OpCodeHandler_Ev_VX*>( self_ptr );
-  instr.set_code( decoder.is_64bit_mode() ? self->code64 : self->code32 );
+  instr.set_code( ( ( decoder.state().flags & StateFlags::W ) != 0 ) ? self->code64 : self->code32 );
 
   // Op1: Vx (XMM register from reg field)
   uint32_t reg_idx = decoder.state().reg + decoder.state().extra_register_base;
@@ -912,7 +951,7 @@ void OpCodeHandler_Ev_VX::decode( const OpCodeHandler* self_ptr, Decoder& decode
   instr.set_op1_kind( OpKind::REGISTER );
 
   // Op0: Ev
-  Register reg_base = decoder.is_64bit_mode() ? Register::RAX : Register::EAX;
+  Register reg_base = ( ( decoder.state().flags & StateFlags::W ) != 0 ) ? Register::RAX : Register::EAX;
   if ( decoder.state().mod_ == 3 ) {
     uint32_t rm_idx = decoder.state().rm + decoder.state().extra_base_register_base;
     instr.set_op0_register( add_reg( reg_base, rm_idx ) );
@@ -1282,7 +1321,7 @@ void OpCodeHandler_Gv_M::decode( const OpCodeHandler* self_ptr, Decoder& decoder
 // OpCodeHandler_Gv_M_as: Similar to Gv_M but uses address size
 void OpCodeHandler_Gv_M_as::decode( const OpCodeHandler* self_ptr, Decoder& decoder, Instruction& instr ) {
   auto* self = reinterpret_cast<const OpCodeHandler_Gv_M_as*>( self_ptr );
-  auto op_size = decoder.state().operand_size;
+  auto op_size = decoder.state().address_size;
   Code codes[] = { self->code16, self->code32, self->code64 };
   instr.set_code( codes[static_cast<std::size_t>( op_size )] );
 
@@ -1357,9 +1396,9 @@ void OpCodeHandler_Gdq_Ev::decode( const OpCodeHandler* self_ptr, Decoder& decod
 
   Register reg_base = get_gpr_base( op_size );
 
-  // Op0: Gv (reg field + REX.R)
+  // Op0: Gdq (reg field + REX.R), it's a 32-bit register unless REX.W is used
   uint32_t reg_idx = decoder.state().reg + decoder.state().extra_register_base;
-  instr.set_op0_register( add_reg( reg_base, reg_idx ) );
+  instr.set_op0_register( add_reg( op_size == OpSize::SIZE64 ? Register::RAX : Register::EAX, reg_idx ) );
   instr.set_op0_kind( OpKind::REGISTER );
 
   // Op1: Ev (r/m field)
@@ -1583,9 +1622,9 @@ void OpCodeHandler_Gv_N_Ib_REX::decode( const OpCodeHandler* self_ptr, Decoder& 
 // OpCodeHandler_Gv_RX: Gv, Rx (XMM register, register form only)
 void OpCodeHandler_Gv_RX::decode( const OpCodeHandler* self_ptr, Decoder& decoder, Instruction& instr ) {
   auto* self = reinterpret_cast<const OpCodeHandler_Gv_RX*>( self_ptr );
-  instr.set_code( decoder.is_64bit_mode() ? self->code64 : self->code32 );
+  instr.set_code( ( ( decoder.state().flags & StateFlags::W ) != 0 ) ? self->code64 : self->code32 );
 
-  Register reg_base = decoder.is_64bit_mode() ? Register::RAX : Register::EAX;
+  Register reg_base = ( ( decoder.state().flags & StateFlags::W ) != 0 ) ? Register::RAX : Register::EAX;
 
   // Op0: Gv
   uint32_t reg_idx = decoder.state().reg + decoder.state().extra_register_base;
@@ -1605,9 +1644,9 @@ void OpCodeHandler_Gv_RX::decode( const OpCodeHandler* self_ptr, Decoder& decode
 // OpCodeHandler_Gv_W: Gv, W (XMM register or memory)
 void OpCodeHandler_Gv_W::decode( const OpCodeHandler* self_ptr, Decoder& decoder, Instruction& instr ) {
   auto* self = reinterpret_cast<const OpCodeHandler_Gv_W*>( self_ptr );
-  instr.set_code( decoder.is_64bit_mode() ? self->code64 : self->code32 );
+  instr.set_code( ( ( decoder.state().flags & StateFlags::W ) != 0 ) ? self->code64 : self->code32 );
 
-  Register reg_base = decoder.is_64bit_mode() ? Register::RAX : Register::EAX;
+  Register reg_base = ( ( decoder.state().flags & StateFlags::W ) != 0 ) ? Register::RAX : Register::EAX;
 
   // Op0: Gv
   uint32_t reg_idx = decoder.state().reg + decoder.state().extra_register_base;
@@ -1628,9 +1667,9 @@ void OpCodeHandler_Gv_W::decode( const OpCodeHandler* self_ptr, Decoder& decoder
 // OpCodeHandler_GvM_VX_Ib: Gv/M, Vx, Ib
 void OpCodeHandler_GvM_VX_Ib::decode( const OpCodeHandler* self_ptr, Decoder& decoder, Instruction& instr ) {
   auto* self = reinterpret_cast<const OpCodeHandler_GvM_VX_Ib*>( self_ptr );
-  instr.set_code( decoder.is_64bit_mode() ? self->code64 : self->code32 );
+  instr.set_code( ( ( decoder.state().flags & StateFlags::W ) != 0 ) ? self->code64 : self->code32 );
 
-  Register reg_base = decoder.is_64bit_mode() ? Register::RAX : Register::EAX;
+  Register reg_base = ( ( decoder.state().flags & StateFlags::W ) != 0 ) ? Register::RAX : Register::EAX;
 
   // Op0: Gv or M
   if ( decoder.state().mod_ == 3 ) {
@@ -1814,7 +1853,7 @@ void OpCodeHandler_Jb::decode( const OpCodeHandler* self_ptr, Decoder& decoder, 
   
   if ( decoder.is_64bit_mode() ) {
     // 64-bit mode: default is 64-bit branch, unless 66 prefix for 16-bit
-    if ( decoder.state().operand_size != OpSize::SIZE16 ) {
+    if ( !( decoder.has_amd_option() && decoder.state().operand_size == OpSize::SIZE16 ) ) {
       uint64_t target = static_cast<uint64_t>( static_cast<int64_t>( rel8 ) + static_cast<int64_t>( decoder.current_ip64() ) );
       instr.set_near_branch64( target );
       instr.set_code( self->code64 );
@@ -1852,33 +1891,30 @@ void OpCodeHandler_Jb2::decode( const OpCodeHandler* self_ptr, Decoder& decoder,
   }
   int8_t rel8 = static_cast<int8_t>( *imm_opt );
   
+  // The operand size selects the branch size and the address size selects the counter register (eg. ECX vs RCX)
   if ( decoder.is_64bit_mode() ) {
-    if ( decoder.state().operand_size == OpSize::SIZE64 ) {
+    // 66h is ignored in 64-bit mode unless it's an AMD CPU
+    if ( !( decoder.has_amd_option() && decoder.state().operand_size == OpSize::SIZE16 ) ) {
       uint64_t target = static_cast<uint64_t>( static_cast<int64_t>( rel8 ) + static_cast<int64_t>( decoder.current_ip64() ) );
       instr.set_near_branch64( target );
-      instr.set_code( self->code64_64 );
+      instr.set_code( decoder.state().address_size == OpSize::SIZE64 ? self->code64_64 : self->code64_32 );
       instr.set_op0_kind( OpKind::NEAR_BRANCH64 );
-    } else if ( decoder.state().operand_size == OpSize::SIZE16 ) {
+    } else {
       uint16_t target = static_cast<uint16_t>( static_cast<int32_t>( rel8 ) + static_cast<int32_t>( decoder.current_ip32() ) );
       instr.set_near_branch16( target );
-      instr.set_code( self->code16_64 );
+      instr.set_code( decoder.state().address_size == OpSize::SIZE64 ? self->code16_64 : self->code16_32 );
       instr.set_op0_kind( OpKind::NEAR_BRANCH16 );
-    } else {
-      uint64_t target = static_cast<uint64_t>( static_cast<int64_t>( rel8 ) + static_cast<int64_t>( decoder.current_ip64() ) );
-      instr.set_near_branch64( target );
-      instr.set_code( self->code64_32 );
-      instr.set_op0_kind( OpKind::NEAR_BRANCH64 );
     }
   } else {
     if ( decoder.state().operand_size == OpSize::SIZE32 ) {
       uint32_t target = static_cast<uint32_t>( static_cast<int32_t>( rel8 ) + static_cast<int32_t>( decoder.current_ip32() ) );
       instr.set_near_branch32( target );
-      instr.set_code( self->code32_32 );
+      instr.set_code( decoder.state().address_size == OpSize::SIZE32 ? self->code32_32 : self->code32_16 );
       instr.set_op0_kind( OpKind::NEAR_BRANCH32 );
     } else {
       uint16_t target = static_cast<uint16_t>( static_cast<int32_t>( rel8 ) + static_cast<int32_t>( decoder.current_ip32() ) );
       instr.set_near_branch16( target );
-      instr.set_code( self->code16_32 );
+      instr.set_code( decoder.state().address_size == OpSize::SIZE32 ? self->code16_32 : self->code16_16 );
       instr.set_op0_kind( OpKind::NEAR_BRANCH16 );
     }
   }
@@ -2021,6 +2057,22 @@ void OpCodeHandler_Jdisp::decode( const OpCodeHandler* self_ptr, Decoder& decode
 // Control/Debug register handlers
 // ============================================================================
 
+// Checks if a control/debug register can't be used as an operand
+static bool is_invalid_control_register( const Decoder& decoder, Register base_reg, uint32_t index ) {
+  if ( decoder.invalid_check_mask() == 0 ) {
+    return false;
+  }
+  if ( base_reg == Register::CR0 ) {
+    // Only CR0, CR2, CR3, CR4 and CR8 exist
+    return !( index == 0 || index == 2 || index == 3 || index == 4 || index == 8 );
+  }
+  if ( base_reg == Register::DR0 ) {
+    // DR8-DR15 don't exist
+    return index > 7;
+  }
+  return false;
+}
+
 // OpCodeHandler_C_R: MOV CRn, r32/64
 void OpCodeHandler_C_R::decode( const OpCodeHandler* self_ptr, Decoder& decoder, Instruction& instr ) {
   auto* self = reinterpret_cast<const OpCodeHandler_C_R*>( self_ptr );
@@ -2036,7 +2088,10 @@ void OpCodeHandler_C_R::decode( const OpCodeHandler* self_ptr, Decoder& decoder,
 
   // Op0: CRn (control register from reg field)
   uint32_t cr_idx = decoder.state().reg + decoder.state().extra_register_base;
-  instr.set_op0_register( add_reg( Register::CR0, cr_idx ) );
+  if ( is_invalid_control_register( decoder, self->base_reg, cr_idx ) ) {
+    decoder.set_invalid_instruction();
+  }
+  instr.set_op0_register( add_reg( self->base_reg, cr_idx ) );
   instr.set_op0_kind( OpKind::REGISTER );
 
   // Op1: r32/64 (from r/m field)
@@ -2065,7 +2120,10 @@ void OpCodeHandler_R_C::decode( const OpCodeHandler* self_ptr, Decoder& decoder,
 
   // Op1: CRn (control register from reg field)
   uint32_t cr_idx = decoder.state().reg + decoder.state().extra_register_base;
-  instr.set_op1_register( add_reg( Register::CR0, cr_idx ) );
+  if ( is_invalid_control_register( decoder, self->base_reg, cr_idx ) ) {
+    decoder.set_invalid_instruction();
+  }
+  instr.set_op1_register( add_reg( self->base_reg, cr_idx ) );
   instr.set_op1_kind( OpKind::REGISTER );
 }
 
@@ -2078,7 +2136,7 @@ void OpCodeHandler_M::decode( const OpCodeHandler* self_ptr, Decoder& decoder, I
   if ( decoder.state().mod_ == 3 ) {
     decoder.set_invalid_instruction();
   } else {
-    instr.set_code( self->code );
+    instr.set_code( ( decoder.state().flags & StateFlags::W ) != 0 && self->code2 != Code::INVALID ? self->code2 : self->code );
     instr.set_op0_kind( OpKind::MEMORY );
     decoder.read_op_mem( instr, 0 );
   }
@@ -2088,7 +2146,8 @@ void OpCodeHandler_M::decode( const OpCodeHandler* self_ptr, Decoder& decoder, I
 void OpCodeHandler_M_REXW::decode( const OpCodeHandler* self_ptr, Decoder& decoder, Instruction& instr ) {
   auto* self = reinterpret_cast<const OpCodeHandler_M_REXW*>( self_ptr );
 
-  if ( ( decoder.state().flags & StateFlags::W ) != 0 ) {
+  bool w = ( decoder.state().flags & StateFlags::W ) != 0;
+  if ( w ) {
     instr.set_code( self->code64 );
   } else {
     instr.set_code( self->code32 );
@@ -2097,6 +2156,8 @@ void OpCodeHandler_M_REXW::decode( const OpCodeHandler* self_ptr, Decoder& decod
   if ( decoder.state().mod_ == 3 ) {
     decoder.set_invalid_instruction();
   } else {
+    // The handler flags tell us if the LOCK prefix can be used (eg. CMPXCHG8B)
+    decoder.state().flags |= w ? self->flags64 : self->flags32;
     instr.set_op0_kind( OpKind::MEMORY );
     decoder.read_op_mem( instr, 0 );
   }
@@ -2106,6 +2167,9 @@ void OpCodeHandler_M_REXW::decode( const OpCodeHandler* self_ptr, Decoder& decod
 void OpCodeHandler_Ms::decode( const OpCodeHandler* self_ptr, Decoder& decoder, Instruction& instr ) {
   auto* self = reinterpret_cast<const OpCodeHandler_Ms*>( self_ptr );
   auto op_size = decoder.state().operand_size;
+  if ( decoder.is_64bit_mode() ) {
+    op_size = OpSize::SIZE64;
+  }
   Code codes[] = { self->code16, self->code32, self->code64 };
   instr.set_code( codes[static_cast<std::size_t>( op_size )] );
 
@@ -2216,6 +2280,8 @@ void OpCodeHandler_MemBx::decode( const OpCodeHandler* self_ptr, Decoder& decode
 void OpCodeHandler_MP::decode( const OpCodeHandler* self_ptr, Decoder& decoder, Instruction& instr ) {
   auto* self = reinterpret_cast<const OpCodeHandler_MP*>( self_ptr );
   instr.set_code( self->code );
+  instr.set_op1_register( add_reg( Register::MM0, decoder.state().reg ) );
+  instr.set_op1_kind( OpKind::REGISTER );
 
   if ( decoder.state().mod_ == 3 ) {
     decoder.set_invalid_instruction();
@@ -2293,7 +2359,11 @@ void OpCodeHandler_Sw_M::decode( const OpCodeHandler* self_ptr, Decoder& decoder
 void OpCodeHandler_PushOpSizeReg::decode( const OpCodeHandler* self_ptr, Decoder& decoder, Instruction& instr ) {
   auto* self = reinterpret_cast<const OpCodeHandler_PushOpSizeReg*>( self_ptr );
   Code codes[] = { self->code16, self->code32, self->code64 };
-  instr.set_code( codes[get_op_size_index( decoder )] );
+  std::size_t size_index = get_op_size_index( decoder );
+  if ( decoder.is_64bit_mode() && size_index != 0 ) {
+    size_index = 2;
+  }
+  instr.set_code( codes[size_index] );
   instr.set_op0_register( self->reg );
 }
 
@@ -2700,6 +2770,7 @@ void OpCodeHandler_Xchg_Reg_rAX::decode( const OpCodeHandler* self_ptr, Decoder&
   
   // Check for PAUSE (F3 90)
   if ( self->index == 0 && decoder.state().mandatory_prefix == DecoderMandatoryPrefix::PF3 ) {
+    decoder.clear_mandatory_prefix_f3( instr );
     instr.set_code( Code::PAUSE );
     return;
   }
@@ -3201,7 +3272,7 @@ void OpCodeHandler_BranchIw::decode( const OpCodeHandler* self_ptr, Decoder& dec
 
   // Select code based on mode
   if ( decoder.is_64bit_mode() ) {
-    if ( decoder.state().operand_size != OpSize::SIZE16 ) {
+    if ( !( decoder.has_amd_option() && decoder.state().operand_size == OpSize::SIZE16 ) ) {
       instr.set_code( self->code64 );
     } else {
       instr.set_code( self->code16 );
@@ -3220,7 +3291,7 @@ void OpCodeHandler_BranchSimple::decode( const OpCodeHandler* self_ptr, Decoder&
   auto* self = reinterpret_cast<const OpCodeHandler_BranchSimple*>( self_ptr );
 
   if ( decoder.is_64bit_mode() ) {
-    if ( decoder.state().operand_size != OpSize::SIZE16 ) {
+    if ( !( decoder.has_amd_option() && decoder.state().operand_size == OpSize::SIZE16 ) ) {
       instr.set_code( self->code64 );
     } else {
       instr.set_code( self->code16 );
@@ -3242,6 +3313,9 @@ void OpCodeHandler_BranchSimple::decode( const OpCodeHandler* self_ptr, Decoder&
 void OpCodeHandler_Iw_Ib::decode( const OpCodeHandler* self_ptr, Decoder& decoder, Instruction& instr ) {
   auto* self = reinterpret_cast<const OpCodeHandler_Iw_Ib*>( self_ptr );
   auto op_size = decoder.state().operand_size;
+  if ( decoder.is_64bit_mode() && op_size == OpSize::SIZE32 ) {
+    op_size = OpSize::SIZE64;
+  }
   Code codes[] = { self->code16, self->code32, self->code64 };
   instr.set_code( codes[static_cast<std::size_t>( op_size )] );
 
@@ -3423,7 +3497,7 @@ void OpCodeHandler_P_R::decode( const OpCodeHandler* self_ptr, Decoder& decoder,
 // OpCodeHandler_P_Ev: Pq, Ev
 void OpCodeHandler_P_Ev::decode( const OpCodeHandler* self_ptr, Decoder& decoder, Instruction& instr ) {
   auto* self = reinterpret_cast<const OpCodeHandler_P_Ev*>( self_ptr );
-  instr.set_code( decoder.is_64bit_mode() ? self->code64 : self->code32 );
+  instr.set_code( ( ( decoder.state().flags & StateFlags::W ) != 0 ) ? self->code64 : self->code32 );
 
   // Op0: Pq (MMX register)
   uint32_t reg_idx = decoder.state().reg;
@@ -3431,7 +3505,7 @@ void OpCodeHandler_P_Ev::decode( const OpCodeHandler* self_ptr, Decoder& decoder
   instr.set_op0_kind( OpKind::REGISTER );
 
   // Op1: Ev
-  Register gpr_base = decoder.is_64bit_mode() ? Register::RAX : Register::EAX;
+  Register gpr_base = ( ( decoder.state().flags & StateFlags::W ) != 0 ) ? Register::RAX : Register::EAX;
   if ( decoder.state().mod_ == 3 ) {
     uint32_t rm_idx = decoder.state().rm + decoder.state().extra_base_register_base;
     instr.set_op1_register( add_reg( gpr_base, rm_idx ) );
@@ -3445,7 +3519,7 @@ void OpCodeHandler_P_Ev::decode( const OpCodeHandler* self_ptr, Decoder& decoder
 // OpCodeHandler_P_Ev_Ib: Pq, Ev, Ib
 void OpCodeHandler_P_Ev_Ib::decode( const OpCodeHandler* self_ptr, Decoder& decoder, Instruction& instr ) {
   auto* self = reinterpret_cast<const OpCodeHandler_P_Ev_Ib*>( self_ptr );
-  instr.set_code( decoder.is_64bit_mode() ? self->code64 : self->code32 );
+  instr.set_code( ( ( decoder.state().flags & StateFlags::W ) != 0 ) ? self->code64 : self->code32 );
 
   // Op0: Pq
   uint32_t reg_idx = decoder.state().reg;
@@ -3453,7 +3527,7 @@ void OpCodeHandler_P_Ev_Ib::decode( const OpCodeHandler* self_ptr, Decoder& deco
   instr.set_op0_kind( OpKind::REGISTER );
 
   // Op1: Ev
-  Register gpr_base = decoder.is_64bit_mode() ? Register::RAX : Register::EAX;
+  Register gpr_base = ( ( decoder.state().flags & StateFlags::W ) != 0 ) ? Register::RAX : Register::EAX;
   if ( decoder.state().mod_ == 3 ) {
     uint32_t rm_idx = decoder.state().rm + decoder.state().extra_base_register_base;
     instr.set_op1_register( add_reg( gpr_base, rm_idx ) );
@@ -3628,7 +3702,7 @@ void OpCodeHandler_VRIbIb::decode( const OpCodeHandler* self_ptr, Decoder& decod
 
 void OpCodeHandler_VW::decode( const OpCodeHandler* self_ptr, Decoder& decoder, Instruction& instr ) {
   auto* self = reinterpret_cast<const OpCodeHandler_VW*>( self_ptr );
-  instr.set_code( self->code );
+  instr.set_code( decoder.state().mod_ < 3 && self->code_w != Code::INVALID ? self->code_w : self->code );
   
   // Op0: XMM register (reg field)
   uint32_t reg_idx = decoder.state().reg + decoder.state().extra_register_base;
@@ -3648,7 +3722,7 @@ void OpCodeHandler_VW::decode( const OpCodeHandler* self_ptr, Decoder& decoder, 
 
 void OpCodeHandler_VWIb::decode( const OpCodeHandler* self_ptr, Decoder& decoder, Instruction& instr ) {
   auto* self = reinterpret_cast<const OpCodeHandler_VWIb*>( self_ptr );
-  instr.set_code( self->code );
+  instr.set_code( ( decoder.state().flags & StateFlags::W ) != 0 && self->code_w != Code::INVALID ? self->code_w : self->code );
   
   // Op0: XMM register (reg field)
   uint32_t reg_idx = decoder.state().reg + decoder.state().extra_register_base;
@@ -4027,48 +4101,19 @@ void OpCodeHandler_RIbIb::decode( const OpCodeHandler* self_ptr, Decoder& decode
 // Wbinvd handler
 // ============================================================================
 
-void OpCodeHandler_Wbinvd::decode( const OpCodeHandler* /*self_ptr*/, Decoder& /*decoder*/, Instruction& instr ) {
-  instr.set_code( Code::WBINVD );
+void OpCodeHandler_Wbinvd::decode( const OpCodeHandler* /*self_ptr*/, Decoder& decoder, Instruction& instr ) {
+  if ( ( decoder.options() & DecoderOptions::NO_WBNOINVD ) != 0 ||
+       decoder.state().mandatory_prefix != DecoderMandatoryPrefix::PF3 ) {
+    instr.set_code( Code::WBINVD );
+  } else {
+    decoder.clear_mandatory_prefix_f3( instr );
+    instr.set_code( Code::WBNOINVD );
+  }
 }
 
 // ============================================================================
 // VEX Handlers
 // ============================================================================
-
-// Helper to get XMM/YMM/ZMM register based on vector length
-static Register get_vec_reg( Register base_reg, uint32_t index, VectorLength vl ) {
-  // base_reg specifies the base register class (XMM0, YMM0, or ZMM0).
-  // The index is added to the appropriate base depending on vector length.
-  // For VEX instructions, base_reg is typically XMM0 and vl determines the actual size.
-  
-  // Determine the register class and offset within that class
-  uint32_t base_val = static_cast<uint32_t>( base_reg );
-  uint32_t xmm0_val = static_cast<uint32_t>( Register::XMM0 );
-  uint32_t ymm0_val = static_cast<uint32_t>( Register::YMM0 );
-  uint32_t zmm0_val = static_cast<uint32_t>( Register::ZMM0 );
-  
-  // Calculate offset within the XMM/YMM/ZMM class
-  uint32_t offset;
-  if ( base_val >= zmm0_val ) {
-    offset = base_val - zmm0_val;
-  } else if ( base_val >= ymm0_val ) {
-    offset = base_val - ymm0_val;
-  } else {
-    offset = base_val - xmm0_val;
-  }
-  
-  // Select the appropriate base based on vector length
-  Register actual_base;
-  if ( vl == VectorLength::L512 ) {
-    actual_base = Register::ZMM0;
-  } else if ( vl == VectorLength::L256 ) {
-    actual_base = Register::YMM0;
-  } else {
-    actual_base = Register::XMM0;
-  }
-  
-  return add_reg( actual_base, offset + index );
-}
 
 // VEX W handler - dispatches to W=0 or W=1 handler based on W flag
 void OpCodeHandler_VEX_W::decode( const OpCodeHandler* self_ptr, Decoder& decoder, Instruction& instruction ) {
@@ -4111,23 +4156,21 @@ void OpCodeHandler_VEX_Simple::decode( const OpCodeHandler* self_ptr, Decoder& /
 void OpCodeHandler_VEX_VHW::decode( const OpCodeHandler* self_ptr, Decoder& decoder, Instruction& instr ) {
   auto* self = reinterpret_cast<const OpCodeHandler_VEX_VHW*>( self_ptr );
   
-  auto vl = decoder.state().vector_length;
-  
   // Op0: V (reg field) - destination
   uint32_t reg_idx = decoder.state().reg + decoder.state().extra_register_base;
-  instr.set_op0_register( get_vec_reg( self->base_reg1, reg_idx, vl ) );
+  instr.set_op0_register( add_reg( self->base_reg1, reg_idx ) );
   instr.set_op0_kind( OpKind::REGISTER );
   
   // Op1: H (vvvv field)
   uint32_t vvvv_idx = decoder.state().vvvv;
-  instr.set_op1_register( get_vec_reg( self->base_reg2, vvvv_idx, vl ) );
+  instr.set_op1_register( add_reg( self->base_reg2, vvvv_idx ) );
   instr.set_op1_kind( OpKind::REGISTER );
   
   // Op2: W (r/m field) - can be register or memory
   if ( decoder.state().mod_ == 3 ) {
     instr.set_code( self->code_r );  // Use register variant code
     uint32_t rm_idx = decoder.state().rm + decoder.state().extra_base_register_base;
-    instr.set_op2_register( get_vec_reg( self->base_reg3, rm_idx, vl ) );
+    instr.set_op2_register( add_reg( self->base_reg3, rm_idx ) );
     instr.set_op2_kind( OpKind::REGISTER );
   } else {
     instr.set_code( self->code_m );  // Use memory variant code
@@ -4146,17 +4189,16 @@ void OpCodeHandler_VEX_VW::decode( const OpCodeHandler* self_ptr, Decoder& decod
   
   instr.set_code( self->code );
   
-  auto vl = decoder.state().vector_length;
   
   // Op0: V (reg field)
   uint32_t reg_idx = decoder.state().reg + decoder.state().extra_register_base;
-  instr.set_op0_register( get_vec_reg( self->base_reg1, reg_idx, vl ) );
+  instr.set_op0_register( add_reg( self->base_reg1, reg_idx ) );
   instr.set_op0_kind( OpKind::REGISTER );
   
   // Op1: W (r/m field)
   if ( decoder.state().mod_ == 3 ) {
     uint32_t rm_idx = decoder.state().rm + decoder.state().extra_base_register_base;
-    instr.set_op1_register( get_vec_reg( self->base_reg2, rm_idx, vl ) );
+    instr.set_op1_register( add_reg( self->base_reg2, rm_idx ) );
     instr.set_op1_kind( OpKind::REGISTER );
   } else {
     decoder.read_op_mem( instr, 1 );
@@ -4171,17 +4213,15 @@ void OpCodeHandler_VEX_VWIb::decode( const OpCodeHandler* self_ptr, Decoder& dec
   bool w_bit = ( decoder.state().flags & static_cast<uint32_t>( StateFlags::W ) ) != 0;
   instr.set_code( w_bit ? self->code_w1 : self->code_w0 );
   
-  auto vl = decoder.state().vector_length;
-  
   // Op0: V (reg field)
   uint32_t reg_idx = decoder.state().reg + decoder.state().extra_register_base;
-  instr.set_op0_register( get_vec_reg( self->base_reg1, reg_idx, vl ) );
+  instr.set_op0_register( add_reg( self->base_reg1, reg_idx ) );
   instr.set_op0_kind( OpKind::REGISTER );
   
   // Op1: W (r/m field)
   if ( decoder.state().mod_ == 3 ) {
     uint32_t rm_idx = decoder.state().rm + decoder.state().extra_base_register_base;
-    instr.set_op1_register( get_vec_reg( self->base_reg2, rm_idx, vl ) );
+    instr.set_op1_register( add_reg( self->base_reg2, rm_idx ) );
     instr.set_op1_kind( OpKind::REGISTER );
   } else {
     decoder.read_op_mem( instr, 1 );
@@ -4200,21 +4240,19 @@ void OpCodeHandler_VEX_VHWIb::decode( const OpCodeHandler* self_ptr, Decoder& de
   auto* self = reinterpret_cast<const OpCodeHandler_VEX_VHWIb*>( self_ptr );
   instr.set_code( self->code );
   
-  auto vl = decoder.state().vector_length;
-  
   // Op0: V (reg field)
   uint32_t reg_idx = decoder.state().reg + decoder.state().extra_register_base;
-  instr.set_op0_register( get_vec_reg( self->base_reg1, reg_idx, vl ) );
+  instr.set_op0_register( add_reg( self->base_reg1, reg_idx ) );
   instr.set_op0_kind( OpKind::REGISTER );
   
   // Op1: H (vvvv)
-  instr.set_op1_register( get_vec_reg( self->base_reg2, decoder.state().vvvv, vl ) );
+  instr.set_op1_register( add_reg( self->base_reg2, decoder.state().vvvv ) );
   instr.set_op1_kind( OpKind::REGISTER );
   
   // Op2: W (r/m)
   if ( decoder.state().mod_ == 3 ) {
     uint32_t rm_idx = decoder.state().rm + decoder.state().extra_base_register_base;
-    instr.set_op2_register( get_vec_reg( self->base_reg3, rm_idx, vl ) );
+    instr.set_op2_register( add_reg( self->base_reg3, rm_idx ) );
     instr.set_op2_kind( OpKind::REGISTER );
   } else {
     decoder.read_op_mem( instr, 2 );
@@ -4239,12 +4277,10 @@ void OpCodeHandler_VEX_WV::decode( const OpCodeHandler* self_ptr, Decoder& decod
   
   instr.set_code( self->code );
   
-  auto vl = decoder.state().vector_length;
-  
   // Op0: W (r/m) - destination
   if ( decoder.state().mod_ == 3 ) {
     uint32_t rm_idx = decoder.state().rm + decoder.state().extra_base_register_base;
-    instr.set_op0_register( get_vec_reg( self->base_reg1, rm_idx, vl ) );
+    instr.set_op0_register( add_reg( self->base_reg1, rm_idx ) );
     instr.set_op0_kind( OpKind::REGISTER );
   } else {
     decoder.read_op_mem( instr, 0 );
@@ -4252,7 +4288,7 @@ void OpCodeHandler_VEX_WV::decode( const OpCodeHandler* self_ptr, Decoder& decod
   
   // Op1: V (reg) - source
   uint32_t reg_idx = decoder.state().reg + decoder.state().extra_register_base;
-  instr.set_op1_register( get_vec_reg( self->base_reg2, reg_idx, vl ) );
+  instr.set_op1_register( add_reg( self->base_reg2, reg_idx ) );
   instr.set_op1_kind( OpKind::REGISTER );
 }
 
@@ -4261,11 +4297,9 @@ void OpCodeHandler_VEX_VM::decode( const OpCodeHandler* self_ptr, Decoder& decod
   auto* self = reinterpret_cast<const OpCodeHandler_VEX_VM*>( self_ptr );
   instr.set_code( self->code );
   
-  auto vl = decoder.state().vector_length;
-  
   // Op0: V (reg)
   uint32_t reg_idx = decoder.state().reg + decoder.state().extra_register_base;
-  instr.set_op0_register( get_vec_reg( self->base_reg, reg_idx, vl ) );
+  instr.set_op0_register( add_reg( self->base_reg, reg_idx ) );
   instr.set_op0_kind( OpKind::REGISTER );
   
   // Op1: M (memory only)
@@ -4281,8 +4315,6 @@ void OpCodeHandler_VEX_MV::decode( const OpCodeHandler* self_ptr, Decoder& decod
   auto* self = reinterpret_cast<const OpCodeHandler_VEX_MV*>( self_ptr );
   instr.set_code( self->code );
   
-  auto vl = decoder.state().vector_length;
-  
   // Op0: M (memory only)
   if ( decoder.state().mod_ == 3 ) {
     decoder.set_invalid_instruction();
@@ -4292,7 +4324,7 @@ void OpCodeHandler_VEX_MV::decode( const OpCodeHandler* self_ptr, Decoder& decod
   
   // Op1: V (reg)
   uint32_t reg_idx = decoder.state().reg + decoder.state().extra_register_base;
-  instr.set_op1_register( get_vec_reg( self->base_reg, reg_idx, vl ) );
+  instr.set_op1_register( add_reg( self->base_reg, reg_idx ) );
   instr.set_op1_kind( OpKind::REGISTER );
 }
 
@@ -4313,15 +4345,13 @@ void OpCodeHandler_VEX_VHM::decode( const OpCodeHandler* self_ptr, Decoder& deco
   auto* self = reinterpret_cast<const OpCodeHandler_VEX_VHM*>( self_ptr );
   instr.set_code( self->code );
   
-  auto vl = decoder.state().vector_length;
-  
   // Op0: V (reg)
   uint32_t reg_idx = decoder.state().reg + decoder.state().extra_register_base;
-  instr.set_op0_register( get_vec_reg( self->base_reg, reg_idx, vl ) );
+  instr.set_op0_register( add_reg( self->base_reg, reg_idx ) );
   instr.set_op0_kind( OpKind::REGISTER );
   
   // Op1: H (vvvv)
-  instr.set_op1_register( get_vec_reg( self->base_reg, decoder.state().vvvv, vl ) );
+  instr.set_op1_register( add_reg( self->base_reg, decoder.state().vvvv ) );
   instr.set_op1_kind( OpKind::REGISTER );
   
   // Op2: M (memory)
@@ -4337,8 +4367,6 @@ void OpCodeHandler_VEX_MHV::decode( const OpCodeHandler* self_ptr, Decoder& deco
   auto* self = reinterpret_cast<const OpCodeHandler_VEX_MHV*>( self_ptr );
   instr.set_code( self->code );
   
-  auto vl = decoder.state().vector_length;
-  
   // Op0: M (memory)
   if ( decoder.state().mod_ == 3 ) {
     decoder.set_invalid_instruction();
@@ -4347,12 +4375,12 @@ void OpCodeHandler_VEX_MHV::decode( const OpCodeHandler* self_ptr, Decoder& deco
   decoder.read_op_mem( instr, 0 );
   
   // Op1: H (vvvv)
-  instr.set_op1_register( get_vec_reg( self->base_reg, decoder.state().vvvv, vl ) );
+  instr.set_op1_register( add_reg( self->base_reg, decoder.state().vvvv ) );
   instr.set_op1_kind( OpKind::REGISTER );
   
   // Op2: V (reg)
   uint32_t reg_idx = decoder.state().reg + decoder.state().extra_register_base;
-  instr.set_op2_register( get_vec_reg( self->base_reg, reg_idx, vl ) );
+  instr.set_op2_register( add_reg( self->base_reg, reg_idx ) );
   instr.set_op2_kind( OpKind::REGISTER );
 }
 
@@ -4363,15 +4391,13 @@ void OpCodeHandler_VEX_VHEv::decode( const OpCodeHandler* self_ptr, Decoder& dec
   bool is_w = ( decoder.state().flags & StateFlags::W ) != 0;
   instr.set_code( is_w && self->code64 != Code::INVALID ? self->code64 : self->code32 );
   
-  auto vl = decoder.state().vector_length;
-  
   // Op0: V (reg)
   uint32_t reg_idx = decoder.state().reg + decoder.state().extra_register_base;
-  instr.set_op0_register( get_vec_reg( self->base_reg, reg_idx, vl ) );
+  instr.set_op0_register( add_reg( self->base_reg, reg_idx ) );
   instr.set_op0_kind( OpKind::REGISTER );
   
   // Op1: H (vvvv)
-  instr.set_op1_register( get_vec_reg( self->base_reg, decoder.state().vvvv, vl ) );
+  instr.set_op1_register( add_reg( self->base_reg, decoder.state().vvvv ) );
   instr.set_op1_kind( OpKind::REGISTER );
   
   // Op2: Ev (gpr r/m)
@@ -4392,15 +4418,13 @@ void OpCodeHandler_VEX_VHEvIb::decode( const OpCodeHandler* self_ptr, Decoder& d
   bool is_w = ( decoder.state().flags & StateFlags::W ) != 0;
   instr.set_code( is_w && self->code64 != Code::INVALID ? self->code64 : self->code32 );
   
-  auto vl = decoder.state().vector_length;
-  
   // Op0: V (reg)
   uint32_t reg_idx = decoder.state().reg + decoder.state().extra_register_base;
-  instr.set_op0_register( get_vec_reg( self->base_reg, reg_idx, vl ) );
+  instr.set_op0_register( add_reg( self->base_reg, reg_idx ) );
   instr.set_op0_kind( OpKind::REGISTER );
   
   // Op1: H (vvvv)
-  instr.set_op1_register( get_vec_reg( self->base_reg, decoder.state().vvvv, vl ) );
+  instr.set_op1_register( add_reg( self->base_reg, decoder.state().vvvv ) );
   instr.set_op1_kind( OpKind::REGISTER );
   
   // Op2: Ev (gpr r/m)
@@ -4481,10 +4505,9 @@ void OpCodeHandler_VEX_Gv_W::decode( const OpCodeHandler* self_ptr, Decoder& dec
   instr.set_op0_kind( OpKind::REGISTER );
   
   // Op1: W (xmm/mem)
-  auto vl = decoder.state().vector_length;
   if ( decoder.state().mod_ == 3 ) {
     uint32_t rm_idx = decoder.state().rm + decoder.state().extra_base_register_base;
-    instr.set_op1_register( get_vec_reg( self->base_reg, rm_idx, vl ) );
+    instr.set_op1_register( add_reg( self->base_reg, rm_idx ) );
     instr.set_op1_kind( OpKind::REGISTER );
   } else {
     decoder.read_op_mem( instr, 1 );
@@ -4506,9 +4529,8 @@ void OpCodeHandler_VEX_Gv_RX::decode( const OpCodeHandler* self_ptr, Decoder& de
   
   // Op1: RX (xmm reg only)
   if ( decoder.state().mod_ == 3 ) {
-    auto vl = decoder.state().vector_length;
     uint32_t rm_idx = decoder.state().rm + decoder.state().extra_base_register_base;
-    instr.set_op1_register( get_vec_reg( self->base_reg, rm_idx, vl ) );
+    instr.set_op1_register( add_reg( self->base_reg, rm_idx ) );
     instr.set_op1_kind( OpKind::REGISTER );
   } else {
     decoder.set_invalid_instruction();
@@ -4628,8 +4650,8 @@ void OpCodeHandler_VEX_Gv_Ev_Ib::decode( const OpCodeHandler* self_ptr, Decoder&
   
   Register base_gpr = is_w ? Register::RAX : Register::EAX;
   
-  // Op0: Gv (vvvv)
-  instr.set_op0_register( add_reg( base_gpr, decoder.state().vvvv ) );
+  // Op0: Gv (reg)
+  instr.set_op0_register( add_reg( base_gpr, decoder.state().reg + decoder.state().extra_register_base ) );
   instr.set_op0_kind( OpKind::REGISTER );
   
   // Op1: Ev (r/m)
@@ -4638,6 +4660,7 @@ void OpCodeHandler_VEX_Gv_Ev_Ib::decode( const OpCodeHandler* self_ptr, Decoder&
     instr.set_op1_register( add_reg( base_gpr, rm_idx ) );
     instr.set_op1_kind( OpKind::REGISTER );
   } else {
+    instr.set_op1_kind( OpKind::MEMORY );
     decoder.read_op_mem( instr, 1 );
   }
   
@@ -4902,16 +4925,14 @@ void OpCodeHandler_VEX_HRIb::decode( const OpCodeHandler* self_ptr, Decoder& dec
   
   instr.set_code( self->code );
   
-  auto vl = decoder.state().vector_length;
-  
   // Op0: H (vvvv field) - vector register destination
   uint32_t vvvv_idx = decoder.state().vvvv;
-  instr.set_op0_register( get_vec_reg( self->base_reg, vvvv_idx, vl ) );
+  instr.set_op0_register( add_reg( self->base_reg, vvvv_idx ) );
   instr.set_op0_kind( OpKind::REGISTER );
   
   // Op1: R (r/m field) - vector register source (reg only)
   uint32_t rm_idx = decoder.state().rm + decoder.state().extra_base_register_base;
-  instr.set_op1_register( get_vec_reg( self->base_reg, rm_idx, vl ) );
+  instr.set_op1_register( add_reg( self->base_reg, rm_idx ) );
   instr.set_op1_kind( OpKind::REGISTER );
   
   // Op2: Ib (immediate byte)
@@ -4935,21 +4956,23 @@ void OpCodeHandler_VEX_rDI_VX_RX::decode( const OpCodeHandler* self_ptr, Decoder
   
   instr.set_code( self->code );
   
-  auto vl = decoder.state().vector_length;
-  
-  // Op0: rDI - implied DI/EDI/RDI based on address size
-  // For 64-bit mode, use RDI; for 32-bit, use EDI
-  instr.set_op0_register( decoder.bitness() == 64 ? Register::RDI : Register::EDI );
-  instr.set_op0_kind( OpKind::REGISTER );
+  // Op0: Memory operand (seg:rDI), DI/EDI/RDI is selected by the address size
+  if ( decoder.state().address_size == OpSize::SIZE64 ) {
+    instr.set_op0_kind( OpKind::MEMORY_SEG_RDI );
+  } else if ( decoder.state().address_size == OpSize::SIZE32 ) {
+    instr.set_op0_kind( OpKind::MEMORY_SEG_EDI );
+  } else {
+    instr.set_op0_kind( OpKind::MEMORY_SEG_DI );
+  }
   
   // Op1: VX (reg field) - vector register
   uint32_t reg_idx = decoder.state().reg + decoder.state().extra_register_base;
-  instr.set_op1_register( get_vec_reg( self->base_reg, reg_idx, vl ) );
+  instr.set_op1_register( add_reg( self->base_reg, reg_idx ) );
   instr.set_op1_kind( OpKind::REGISTER );
   
   // Op2: RX (r/m field) - vector register
   uint32_t rm_idx = decoder.state().rm + decoder.state().extra_base_register_base;
-  instr.set_op2_register( get_vec_reg( self->base_reg, rm_idx, vl ) );
+  instr.set_op2_register( add_reg( self->base_reg, rm_idx ) );
   instr.set_op2_kind( OpKind::REGISTER );
 }
 
@@ -4978,12 +5001,10 @@ void OpCodeHandler_VEX_WHV::decode( const OpCodeHandler* self_ptr, Decoder& deco
   
   instr.set_code( self->code );
   
-  auto vl = decoder.state().vector_length;
-  
   // Op0: W (r/m field) - destination
   if ( decoder.state().mod_ == 3 ) {
     uint32_t rm_idx = decoder.state().rm + decoder.state().extra_base_register_base;
-    instr.set_op0_register( get_vec_reg( self->base_reg, rm_idx, vl ) );
+    instr.set_op0_register( add_reg( self->base_reg, rm_idx ) );
     instr.set_op0_kind( OpKind::REGISTER );
   } else {
     instr.set_op0_kind( OpKind::MEMORY );
@@ -4992,12 +5013,12 @@ void OpCodeHandler_VEX_WHV::decode( const OpCodeHandler* self_ptr, Decoder& deco
   
   // Op1: H (vvvv field)
   uint32_t vvvv_idx = decoder.state().vvvv;
-  instr.set_op1_register( get_vec_reg( self->base_reg, vvvv_idx, vl ) );
+  instr.set_op1_register( add_reg( self->base_reg, vvvv_idx ) );
   instr.set_op1_kind( OpKind::REGISTER );
   
   // Op2: V (reg field)
   uint32_t reg_idx = decoder.state().reg + decoder.state().extra_register_base;
-  instr.set_op2_register( get_vec_reg( self->base_reg, reg_idx, vl ) );
+  instr.set_op2_register( add_reg( self->base_reg, reg_idx ) );
   instr.set_op2_kind( OpKind::REGISTER );
 }
 
@@ -5006,17 +5027,15 @@ void OpCodeHandler_VEX_VWH::decode( const OpCodeHandler* self_ptr, Decoder& deco
   
   instr.set_code( self->code );
   
-  auto vl = decoder.state().vector_length;
-  
   // Op0: V (reg field) - destination
   uint32_t reg_idx = decoder.state().reg + decoder.state().extra_register_base;
-  instr.set_op0_register( get_vec_reg( self->base_reg, reg_idx, vl ) );
+  instr.set_op0_register( add_reg( self->base_reg, reg_idx ) );
   instr.set_op0_kind( OpKind::REGISTER );
   
   // Op1: W (r/m field)
   if ( decoder.state().mod_ == 3 ) {
     uint32_t rm_idx = decoder.state().rm + decoder.state().extra_base_register_base;
-    instr.set_op1_register( get_vec_reg( self->base_reg, rm_idx, vl ) );
+    instr.set_op1_register( add_reg( self->base_reg, rm_idx ) );
     instr.set_op1_kind( OpKind::REGISTER );
   } else {
     instr.set_op1_kind( OpKind::MEMORY );
@@ -5025,7 +5044,7 @@ void OpCodeHandler_VEX_VWH::decode( const OpCodeHandler* self_ptr, Decoder& deco
   
   // Op2: H (vvvv field)
   uint32_t vvvv_idx = decoder.state().vvvv;
-  instr.set_op2_register( get_vec_reg( self->base_reg, vvvv_idx, vl ) );
+  instr.set_op2_register( add_reg( self->base_reg, vvvv_idx ) );
   instr.set_op2_kind( OpKind::REGISTER );
 }
 
@@ -5034,12 +5053,10 @@ void OpCodeHandler_VEX_WVIb::decode( const OpCodeHandler* self_ptr, Decoder& dec
   
   instr.set_code( self->code );
   
-  auto vl = decoder.state().vector_length;
-  
   // Op0: W (r/m field) - destination
   if ( decoder.state().mod_ == 3 ) {
     uint32_t rm_idx = decoder.state().rm + decoder.state().extra_base_register_base;
-    instr.set_op0_register( get_vec_reg( self->base_reg1, rm_idx, vl ) );
+    instr.set_op0_register( add_reg( self->base_reg1, rm_idx ) );
     instr.set_op0_kind( OpKind::REGISTER );
   } else {
     instr.set_op0_kind( OpKind::MEMORY );
@@ -5048,7 +5065,7 @@ void OpCodeHandler_VEX_WVIb::decode( const OpCodeHandler* self_ptr, Decoder& dec
   
   // Op1: V (reg field)
   uint32_t reg_idx = decoder.state().reg + decoder.state().extra_register_base;
-  instr.set_op1_register( get_vec_reg( self->base_reg2, reg_idx, vl ) );
+  instr.set_op1_register( add_reg( self->base_reg2, reg_idx ) );
   instr.set_op1_kind( OpKind::REGISTER );
   
   // Op2: Ib (immediate byte)
@@ -5066,22 +5083,20 @@ void OpCodeHandler_VEX_VHWIs4::decode( const OpCodeHandler* self_ptr, Decoder& d
   
   instr.set_code( self->code );
   
-  auto vl = decoder.state().vector_length;
-  
   // Op0: V (reg field) - destination
   uint32_t reg_idx = decoder.state().reg + decoder.state().extra_register_base;
-  instr.set_op0_register( get_vec_reg( self->base_reg, reg_idx, vl ) );
+  instr.set_op0_register( add_reg( self->base_reg, reg_idx ) );
   instr.set_op0_kind( OpKind::REGISTER );
   
   // Op1: H (vvvv field)
   uint32_t vvvv_idx = decoder.state().vvvv;
-  instr.set_op1_register( get_vec_reg( self->base_reg, vvvv_idx, vl ) );
+  instr.set_op1_register( add_reg( self->base_reg, vvvv_idx ) );
   instr.set_op1_kind( OpKind::REGISTER );
   
   // Op2: W (r/m field)
   if ( decoder.state().mod_ == 3 ) {
     uint32_t rm_idx = decoder.state().rm + decoder.state().extra_base_register_base;
-    instr.set_op2_register( get_vec_reg( self->base_reg, rm_idx, vl ) );
+    instr.set_op2_register( add_reg( self->base_reg, rm_idx ) );
     instr.set_op2_kind( OpKind::REGISTER );
   } else {
     instr.set_op2_kind( OpKind::MEMORY );
@@ -5095,7 +5110,7 @@ void OpCodeHandler_VEX_VHWIs4::decode( const OpCodeHandler* self_ptr, Decoder& d
     return;
   }
   uint32_t is4_reg = ( *imm >> 4 ) & 0xF;
-  instr.set_op3_register( get_vec_reg( self->base_reg, is4_reg, vl ) );
+  instr.set_op3_register( add_reg( self->base_reg, is4_reg ) );
   instr.set_op3_kind( OpKind::REGISTER );
 }
 
@@ -5104,18 +5119,26 @@ void OpCodeHandler_VEX_VHIs4W::decode( const OpCodeHandler* self_ptr, Decoder& d
   
   instr.set_code( self->code );
   
-  auto vl = decoder.state().vector_length;
-  
   // Op0: V (reg field) - destination
   uint32_t reg_idx = decoder.state().reg + decoder.state().extra_register_base;
-  instr.set_op0_register( get_vec_reg( self->base_reg, reg_idx, vl ) );
+  instr.set_op0_register( add_reg( self->base_reg, reg_idx ) );
   instr.set_op0_kind( OpKind::REGISTER );
   
   // Op1: H (vvvv field)
   uint32_t vvvv_idx = decoder.state().vvvv;
-  instr.set_op1_register( get_vec_reg( self->base_reg, vvvv_idx, vl ) );
+  instr.set_op1_register( add_reg( self->base_reg, vvvv_idx ) );
   instr.set_op1_kind( OpKind::REGISTER );
   
+  // Op3: W (r/m field)
+  if ( decoder.state().mod_ == 3 ) {
+    uint32_t rm_idx = decoder.state().rm + decoder.state().extra_base_register_base;
+    instr.set_op3_register( add_reg( self->base_reg, rm_idx ) );
+    instr.set_op3_kind( OpKind::REGISTER );
+  } else {
+    instr.set_op3_kind( OpKind::MEMORY );
+    decoder.read_op_mem( instr, 3 );
+  }
+
   // Op2: Is4 (immediate byte encodes register in bits 7:4) - read immediate first
   auto imm = decoder.read_byte();
   if ( !imm ) {
@@ -5123,18 +5146,9 @@ void OpCodeHandler_VEX_VHIs4W::decode( const OpCodeHandler* self_ptr, Decoder& d
     return;
   }
   uint32_t is4_reg = ( *imm >> 4 ) & 0xF;
-  instr.set_op2_register( get_vec_reg( self->base_reg, is4_reg, vl ) );
+  instr.set_op2_register( add_reg( self->base_reg, is4_reg ) );
   instr.set_op2_kind( OpKind::REGISTER );
   
-  // Op3: W (r/m field)
-  if ( decoder.state().mod_ == 3 ) {
-    uint32_t rm_idx = decoder.state().rm + decoder.state().extra_base_register_base;
-    instr.set_op3_register( get_vec_reg( self->base_reg, rm_idx, vl ) );
-    instr.set_op3_kind( OpKind::REGISTER );
-  } else {
-    instr.set_op3_kind( OpKind::MEMORY );
-    decoder.read_op_mem( instr, 3 );
-  }
 }
 
 void OpCodeHandler_VEX_VHWIs5::decode( const OpCodeHandler* self_ptr, Decoder& decoder, Instruction& instr ) {
@@ -5142,22 +5156,20 @@ void OpCodeHandler_VEX_VHWIs5::decode( const OpCodeHandler* self_ptr, Decoder& d
   
   instr.set_code( self->code );
   
-  auto vl = decoder.state().vector_length;
-  
   // Op0: V (reg field) - destination
   uint32_t reg_idx = decoder.state().reg + decoder.state().extra_register_base;
-  instr.set_op0_register( get_vec_reg( self->base_reg, reg_idx, vl ) );
+  instr.set_op0_register( add_reg( self->base_reg, reg_idx ) );
   instr.set_op0_kind( OpKind::REGISTER );
   
   // Op1: H (vvvv field)
   uint32_t vvvv_idx = decoder.state().vvvv;
-  instr.set_op1_register( get_vec_reg( self->base_reg, vvvv_idx, vl ) );
+  instr.set_op1_register( add_reg( self->base_reg, vvvv_idx ) );
   instr.set_op1_kind( OpKind::REGISTER );
   
   // Op2: W (r/m field)
   if ( decoder.state().mod_ == 3 ) {
     uint32_t rm_idx = decoder.state().rm + decoder.state().extra_base_register_base;
-    instr.set_op2_register( get_vec_reg( self->base_reg, rm_idx, vl ) );
+    instr.set_op2_register( add_reg( self->base_reg, rm_idx ) );
     instr.set_op2_kind( OpKind::REGISTER );
   } else {
     instr.set_op2_kind( OpKind::MEMORY );
@@ -5171,7 +5183,7 @@ void OpCodeHandler_VEX_VHWIs5::decode( const OpCodeHandler* self_ptr, Decoder& d
     return;
   }
   uint32_t is5_reg = ( *imm >> 4 ) & 0xF;
-  instr.set_op3_register( get_vec_reg( self->base_reg, is5_reg, vl ) );
+  instr.set_op3_register( add_reg( self->base_reg, is5_reg ) );
   instr.set_op3_kind( OpKind::REGISTER );
   
   // Op4: Lower 4 bits of immediate as immediate value
@@ -5184,17 +5196,25 @@ void OpCodeHandler_VEX_VHIs5W::decode( const OpCodeHandler* self_ptr, Decoder& d
   
   instr.set_code( self->code );
   
-  auto vl = decoder.state().vector_length;
-  
   // Op0: V (reg field) - destination
   uint32_t reg_idx = decoder.state().reg + decoder.state().extra_register_base;
-  instr.set_op0_register( get_vec_reg( self->base_reg, reg_idx, vl ) );
+  instr.set_op0_register( add_reg( self->base_reg, reg_idx ) );
   instr.set_op0_kind( OpKind::REGISTER );
   
   // Op1: H (vvvv field)
   uint32_t vvvv_idx = decoder.state().vvvv;
-  instr.set_op1_register( get_vec_reg( self->base_reg, vvvv_idx, vl ) );
+  instr.set_op1_register( add_reg( self->base_reg, vvvv_idx ) );
   instr.set_op1_kind( OpKind::REGISTER );
+  
+  // Op3: W (r/m field)
+  if ( decoder.state().mod_ == 3 ) {
+    uint32_t rm_idx = decoder.state().rm + decoder.state().extra_base_register_base;
+    instr.set_op3_register( add_reg( self->base_reg, rm_idx ) );
+    instr.set_op3_kind( OpKind::REGISTER );
+  } else {
+    instr.set_op3_kind( OpKind::MEMORY );
+    decoder.read_op_mem( instr, 3 );
+  }
   
   // Op2: Is5 (immediate byte encodes register in bits 7:4) - read immediate first
   auto imm = decoder.read_byte();
@@ -5203,18 +5223,8 @@ void OpCodeHandler_VEX_VHIs5W::decode( const OpCodeHandler* self_ptr, Decoder& d
     return;
   }
   uint32_t is5_reg = ( *imm >> 4 ) & 0xF;
-  instr.set_op2_register( get_vec_reg( self->base_reg, is5_reg, vl ) );
+  instr.set_op2_register( add_reg( self->base_reg, is5_reg ) );
   instr.set_op2_kind( OpKind::REGISTER );
-  
-  // Op3: W (r/m field)
-  if ( decoder.state().mod_ == 3 ) {
-    uint32_t rm_idx = decoder.state().rm + decoder.state().extra_base_register_base;
-    instr.set_op3_register( get_vec_reg( self->base_reg, rm_idx, vl ) );
-    instr.set_op3_kind( OpKind::REGISTER );
-  } else {
-    instr.set_op3_kind( OpKind::MEMORY );
-    decoder.read_op_mem( instr, 3 );
-  }
   
   // Op4: Lower 4 bits of immediate as immediate value
   instr.set_op4_kind( OpKind::IMMEDIATE8 );
@@ -5683,6 +5693,9 @@ void OpCodeHandler_EVEX_VectorLength::decode( const OpCodeHandler* self_ptr, Dec
 void OpCodeHandler_EVEX_VectorLength_er::decode( const OpCodeHandler* self_ptr, Decoder& decoder, Instruction& instruction ) {
   auto* self = reinterpret_cast<const OpCodeHandler_EVEX_VectorLength_er*>( self_ptr );
   auto vl = decoder.state().vector_length;
+  if ( decoder.state().mod_ == 3 && ( decoder.state().flags & static_cast<uint32_t>( StateFlags::B ) ) != 0 ) {
+    vl = VectorLength::L512;
+  }
   HandlerEntry handler;
   switch ( vl ) {
     case VectorLength::L128: handler = self->handler_128; break;
@@ -5897,7 +5910,7 @@ void OpCodeHandler_EVEX_VkHW_er::decode( const OpCodeHandler* self_ptr, Decoder&
 }
 
 void OpCodeHandler_EVEX_VkHW_er_ur::decode( const OpCodeHandler* self_ptr, Decoder& decoder, Instruction& instr ) {
-  // This is like VkHW_er but with unconditional rounding (always uses embedded rounding for reg form)
+  // This is like VkHW_er but the destination register must not be one of the source registers (ur = unique registers)
   auto* self = reinterpret_cast<const OpCodeHandler_EVEX_VkHW_er_ur*>( self_ptr );
   instr.set_code( self->code );
   
@@ -5916,12 +5929,20 @@ void OpCodeHandler_EVEX_VkHW_er_ur::decode( const OpCodeHandler* self_ptr, Decod
     uint32_t rm_idx = decoder.state().rm + decoder.state().extra_base_register_base + decoder.state().extra_base_register_base_evex;
     instr.set_op2_register( add_reg( self->base_reg, rm_idx ) );
     instr.set_op2_kind( OpKind::REGISTER );
+    if ( decoder.invalid_check_mask() != 0 && ( reg_idx == vvvv_idx || reg_idx == rm_idx ) ) {
+      decoder.set_invalid_instruction();
+    }
     
-    // Unconditional rounding: L'L always encodes rounding mode (1-4) for reg form
-    auto rc = static_cast<RoundingControl>( static_cast<uint32_t>( decoder.state().vector_length ) + 1 );
-    instr.set_rounding_control( rc );
+    // Embedded rounding: L'L encodes the rounding mode (1-4) for reg form
+    if ( ( decoder.state().flags & static_cast<uint32_t>( StateFlags::B ) ) != 0 ) {
+      auto rc = static_cast<RoundingControl>( static_cast<uint32_t>( decoder.state().vector_length ) + 1 );
+      instr.set_rounding_control( rc );
+    }
   } else {
     instr.set_op2_kind( OpKind::MEMORY );
+    if ( decoder.invalid_check_mask() != 0 && reg_idx == vvvv_idx ) {
+      decoder.set_invalid_instruction();
+    }
     // Handle broadcast for memory form
     if ( ( decoder.state().flags & static_cast<uint32_t>( StateFlags::B ) ) != 0 ) {
       if ( self->can_broadcast ) {
@@ -6865,7 +6886,7 @@ void OpCodeHandler_EVEX_KP1HW::decode( const OpCodeHandler* self_ptr, Decoder& d
   instr.set_code( self->code );
   
   // Op0: K (reg field + 1) - mask register destination (K reg is reg+1 to avoid K0)
-  uint32_t reg_idx = ( decoder.state().reg + 1 ) & 7;
+  uint32_t reg_idx = decoder.state().reg;
   instr.set_op0_register( add_reg( Register::K0, reg_idx ) );
   instr.set_op0_kind( OpKind::REGISTER );
   
@@ -7293,7 +7314,7 @@ void OpCodeHandler_EVEX_V_H_Ev_er::decode( const OpCodeHandler* self_ptr, Decode
     }
   } else {
     instr.set_op2_kind( OpKind::MEMORY );
-    decoder.read_op_mem( instr, 2 );
+    decoder.read_op_mem_evex( instr, 2, w ? self->tuple_type64 : self->tuple_type32 );
   }
 }
 

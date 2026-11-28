@@ -175,6 +175,9 @@ private:
 /// @brief Read EVEX handler tables (returns 5 tables: 0F, 0F38, 0F3A, MAP5, MAP6)
 [[nodiscard]] std::vector<std::vector<HandlerEntry>> read_evex_tables();
 
+/// @brief Read XOP handler tables (returns 3 tables: MAP8, MAP9, MAP10)
+[[nodiscard]] std::vector<std::vector<HandlerEntry>> read_xop_tables();
+
 } // namespace internal
 } // namespace iced_x86
 

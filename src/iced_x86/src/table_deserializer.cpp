@@ -4,6 +4,7 @@
 #include "iced_x86/internal/table_deserializer.hpp"
 #include "iced_x86/internal/data_legacy.hpp"
 #include "iced_x86/internal/data_vex.hpp"
+#include "iced_x86/internal/data_xop.hpp"
 #include "iced_x86/internal/data_evex.hpp"
 #include "iced_x86/internal/vex_op_code_handler_kind.hpp"
 #include "iced_x86/internal/evex_op_code_handler_kind.hpp"
@@ -431,7 +432,7 @@ void read_legacy_handlers( TableDeserializer& deserializer, std::vector<HandlerE
       auto h8 = deserializer.read_handler();
       auto flags = deserializer.read_legacy_handler_flags();
       result.push_back( make_handler( OpCodeHandler_MandatoryPrefix3{
-        true, { h1, h2, h3, h4 }, { h5, h6, h7, h8 }, flags } ) );
+        true, { h1, h3, h5, h7 }, { h2, h4, h6, h8 }, flags } ) );
       return;
     }
 
@@ -1114,7 +1115,8 @@ void read_legacy_handlers( TableDeserializer& deserializer, std::vector<HandlerE
       auto [c32, c64] = deserializer.read_code2();
       auto flags32 = deserializer.read_handler_flags();
       auto flags64 = deserializer.read_handler_flags();
-      result.push_back( make_handler( OpCodeHandler_M_REXW{ true, c32, c64, flags32, flags64 } ) );
+      result.push_back( make_handler( OpCodeHandler_M_REXW{
+        true, c32, c64, handler_flags_to_state_flags( flags32 ), handler_flags_to_state_flags( flags64 ) } ) );
       return;
     }
 
@@ -1915,7 +1917,8 @@ void read_vex_handlers( TableDeserializer& deserializer, std::vector<HandlerEntr
 
     case VexOpCodeHandlerKind::VHW_3: {
       auto reg = deserializer.read_register();
-      auto [c1, c2] = deserializer.read_code2();
+      auto c1 = deserializer.read_code();
+      auto c2 = deserializer.read_code();
       result.push_back( make_handler( OpCodeHandler_VEX_VHW{ true, reg, reg, reg, c1, c2 } ) );
       return;
     }
@@ -2358,6 +2361,23 @@ std::vector<std::vector<HandlerEntry>> read_vex_tables() {
     tables[0] = deserializer.table( VEX_HANDLERS_0F_INDEX );
     tables[1] = deserializer.table( VEX_HANDLERS_0F38_INDEX );
     tables[2] = deserializer.table( VEX_HANDLERS_0F3A_INDEX );
+    return tables;
+  }();
+  return cached_tables;
+}
+
+std::vector<std::vector<HandlerEntry>> read_xop_tables() {
+  static std::vector<std::vector<HandlerEntry>> cached_tables = []() {
+    TableDeserializer deserializer(
+      std::span<const uint8_t>( g_xop_tbl_data, sizeof(g_xop_tbl_data)),
+      XOP_MAX_ID_NAMES,
+      read_vex_handlers
+    );
+    deserializer.deserialize();
+    std::vector<std::vector<HandlerEntry>> tables( 3 );
+    tables[0] = deserializer.table( XOP_HANDLERS_MAP8_INDEX );
+    tables[1] = deserializer.table( XOP_HANDLERS_MAP9_INDEX );
+    tables[2] = deserializer.table( XOP_HANDLERS_MAP10_INDEX );
     return tables;
   }();
   return cached_tables;
